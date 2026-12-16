@@ -1,109 +1,164 @@
 #!/usr/bin/env python3
 """Peneira — filtro local de logs e leitura de contadores do Codex."""
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from typing import Optional
 
-ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Remove sequências CSI e OSC (inclusive links), preservando o texto visível.
+ANSI = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|[\x01-\x08\x0b-\x1f\x7f-\x9f]"
+)
+CODES = "|".join(sorted(set(errno.errorcode.values()) | {
+    "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ENOENT",
+    "EACCES", "ETIMEDOUT", "EADDRINUSE", "EPIPE", "ERR",
+}))
 ERROR = re.compile(
     r"\b(?:errors?|erros?|fail(?:ed|ures?|s)?|falh(?:ou|as?)|fatal|panic|"
     r"traceback|exception|assertion|denied|timeout|timed out|killed|segfault|"
     r"caused by|not ok|não encontrado|denegado|rejected|blocked|"
-    r"\w+(?:Error|Exception)|(?-i:E[A-Z]{3,})|TS\d{4,}|exit (?:code|status) [1-9]\d*)\b|[✗✖❌]",
+    rf"\w+(?:Error|Exception)|(?-i:{CODES})|TS\d{{4,}}|exit (?:code|status) [1-9]\d*)\b|[✗✖❌]",
     re.IGNORECASE,
 )
 WARN = re.compile(r"\b(?:warn(?:ings?)?|avisos?|deprecated|skipped|flaky)\b|⚠", re.I)
-ZERO = re.compile(r"\b0 (?:errors?|failed|failures?|warnings?|erros?|falhas?)\b", re.I)
+ZERO = re.compile(
+    r"\b(?:(?<![.:-])0\s+(?:errors|failed|failures|warnings|erros|falhas)"
+    r"|(?:errors?|failed|failures?|warnings?|erros?|falhas?)\s*[:=]\s*0(?=\s*(?:$|[,;|)\]])))\b", re.I
+)
 
 
-def clip(line, limit, focus=0):
+def clip(line, limit, focus=None):
+    """Recorta intervalos disjuntos. Se houver indício, inclui seu entorno."""
     if len(line) <= limit:
         return line
-    if focus > limit // 2:
-        mid = max(0, min(focus - limit // 5, len(line) - limit // 2))
-        return line[:limit // 5] + " … " + line[mid:mid + limit // 2] + " … " + line[-(limit // 5):]
-    return line[:limit * 2 // 3] + " … " + line[-(limit // 4):]
+    available = limit - 6
+    edge = available // 5
+    middle = available - 2 * edge
+    start = min(max((focus or 0) - middle // 3, edge), len(line) - edge - middle)
+    end = start + middle
+    left = " … " if start > edge else ""
+    right = " … " if end < len(line) - edge else ""
+    return line[:edge] + left + line[start:end] + right + line[-edge:]
+
+
+@dataclass
+class Row:
+    number: int
+    text: str
+    failure: bool
+    before: Optional["Row"] = None
+    after: Optional["Row"] = None
+
+
+class Samples:
+    """Reserva espaço para os primeiros e os últimos diagnósticos distintos."""
+
+    def __init__(self, capacity):
+        self.first = {}
+        self.recent = OrderedDict()
+        self.capacity = capacity
+
+    def keep(self, row):
+        key = row.text
+        if key in self.first:
+            return
+        if len(self.first) < self.capacity:
+            self.first[key] = row
+            return
+        if key not in self.recent and len(self.recent) >= self.capacity:
+            self.recent.popitem(last=False)
+        self.recent[key] = row
+        self.recent.move_to_end(key)
+
+    def ordered(self):
+        if not self.first:
+            return
+        yield next(iter(self.first.values()))
+        yield next(reversed((self.recent or self.first).values()))
+        yield from self.first.values()
+        yield from reversed(self.recent.values())
 
 
 def summarize(lines, budget=4000):
-    """Guarda uma janela limitada de candidatos. A saída tem no máximo budget caracteres."""
+    """Limita a saída em caracteres. Não conserva o histórico inteiro do log."""
+    if not 800 <= budget <= 32000:
+        raise ValueError("Use um limite entre 800 e 32000.")
     head, tail = [], deque(maxlen=6)
-    front, back = {}, deque(maxlen=budget // 10)
-    warnings, neighbors = {}, {}
+    errors, warnings = Samples(budget // 8), Samples(budget // 16)
     original, size, failures, total = [], 0, 0, 0
     previous = None
-    after = False
     for total, raw in enumerate(lines, 1):
         if "\x00" in raw:
             raise ValueError("Entrada binária. Use um log de texto.")
         line = ANSI.sub("", raw.rstrip("\r\n"))
-        size += len(line) + 1
+        newline = "\n" if raw.endswith(("\n", "\r")) else ""
+        size += len(line) + len(newline)
         if size <= budget:
-            original.append(line)
+            original.append(line + newline)
         clean = ZERO.sub(lambda m: " " * len(m[0]), line)
-        match = ERROR.search(clean)
-        short = clip(line, min(500, budget // 4), match.start() if match else 0)
-        item = (total, short)
-        if total <= 2:
-            head.append(item)
-        tail.append(item)
-        if after and len(neighbors) < budget // 5:
-            neighbors[total] = short
-        if match:
+        error = ERROR.search(clean)
+        warning = None if error else WARN.search(clean)
+        signal = error or warning
+        short = clip(line, min(500, budget // 5), signal.start() if signal else None)
+        row = Row(total, short, bool(error))
+        if previous and previous.failure and not error:
+            previous.after = row
+        if error:
             failures += 1
-            if len(front) < budget // 10:
-                front.setdefault(short, item)
-            back.append(item)
-            if previous and len(neighbors) < budget // 5:
-                neighbors[previous[0]] = previous[1]
-        elif WARN.search(clean) and len(warnings) < budget // 10:
-            warnings.setdefault(short, item)
-        after, previous = bool(match), item
-
-    def render(values):
-        return "".join(line + "\n" for line in values)
+            if previous and not previous.failure:
+                row.before = previous
+            errors.keep(row)
+        elif warning:
+            warnings.keep(row)
+        if line.strip():
+            if len(head) < 2:
+                head.append(row)
+            tail.append(row)
+        previous = row
 
     if size <= budget:
-        return render(original)
+        return "".join(original)
+
     chosen = {}
-    remaining = budget - 160
     seen = set()
+    remaining = budget - 160  # reserva o cabeçalho, inclusive as contagens
+    shown_failures = 0
 
-    def add(item, unique=False):
-        nonlocal remaining
-        n, s = item
-        if n in chosen or (unique and s in seen):
+    def add(row):
+        nonlocal remaining, shown_failures
+        if not row or not row.text.strip() or row.text in seen:
             return
-        row = f"{n} | {s}"
-        if len(row) + 1 <= remaining:
-            chosen[n] = row
-            seen.add(s)
-            remaining -= len(row) + 1
+        rendered = f"{row.number} | {row.text}\n"
+        if len(rendered) <= remaining:
+            chosen[row.number] = rendered
+            seen.add(row.text)
+            remaining -= len(rendered)
+            shown_failures += row.failure
 
-    if front:
-        add(next(iter(front.values())))
-    if back:
-        add(back[-1], True)
-    add(tail[-1])
-    for item in front.values():
-        add(item, True)
-    for item in reversed(back):
-        add(item, True)
-    for item in list(reversed(tail))[:3] + head:
-        add(item)
-    for item in warnings.values():
-        add(item, True)
-    for item in neighbors.items():
-        add(item)
-    for item in tail:
-        add(item)
-    header = (f"[Resumo parcial | {total} linhas | {total-len(chosen)} omitidas | "
-              f"{failures} com indício de falha no original | … indica corte]")
-    return render([header] + [chosen[n] for n in sorted(chosen)])
+    if tail:
+        add(tail[-1])
+    for row in errors.ordered():
+        add(row)
+    for row in errors.ordered():
+        if row.number in chosen:
+            add(row.after)
+            add(row.before)
+    for row in warnings.ordered():
+        add(row)
+    for row in list(reversed(tail))[:3] + head + list(tail):
+        add(row)
+    header = (
+        f"[Resumo parcial | {total} linhas | {total-len(chosen)} omitidas | "
+        f"{failures} com indício de falha ({shown_failures} exibidas) | … indica corte]\n"
+    )
+    return header + "".join(chosen[n] for n in sorted(chosen))
 
 
 def read_usage(source):
@@ -183,8 +238,9 @@ def main():
                 with args.arquivo.open(encoding="utf-8", errors="replace") as stream:
                     result = summarize(stream, args.limite)
             else:
+                sys.stdin.reconfigure(encoding="utf-8", errors="replace", newline=None)
                 result = summarize(sys.stdin, args.limite)
-            sys.stdout.write(result)
+            sys.stdout.buffer.write(result.encode("utf-8"))
         else:
             with (args.arquivo or current_session()).open(encoding="utf-8", errors="replace") as stream:
                 data = read_usage(stream)

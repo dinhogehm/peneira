@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -66,6 +68,12 @@ class FilterTests(unittest.TestCase):
         out = compact(("execução concluída em 3s, 0 errors, 0 failed\n" * 100))
         self.assertIn("0 com indício", out)
 
+    def test_zero_in_diagnostic(self):
+        for message in ("ERROR: 0 bytes written", "error: 0.0.0.0:1234 already in use",
+                        "worker-0 ERROR broken", "10:00:00.0 ERROR could not load"):
+            self.assertIn(message, compact(FILL + message + "\n" + FILL))
+        self.assertIn("0 com indício", compact("Errors: 0, Failures: 0\n" * 200))
+
     def test_budget_and_edges(self):
         original = "".join(f"ERROR linha {n} " + "á" * 200 + "\n" for n in range(1000))
         for n in [800, 1000, 2000, 32000]:
@@ -75,6 +83,51 @@ class FilterTests(unittest.TestCase):
             self.assertIn("ERROR linha 999 ", out)
             self.assertIn("omitidas", out)
 
+    def test_errors_keep_context_amid_repeats(self):
+        text = "ERROR: erro1\n" * 300 + "origem\nTypeError: erro2\n  at arquivo.ts:90\n" + FILL
+        result = compact(text, 800)
+        self.assertEqual(result.count("ERROR: erro1"), 1)
+        self.assertIn("301 | origem\n302 | TypeError: erro2\n303 |   at arquivo.ts:90", result)
+        self.assertIn("301 com indício de falha (2 exibidas)", result)
+
+    def test_event_noise(self):
+        noise = "".join(f"EVENT {i} ENABLED ENVIRONMENT EXECUTED\n" for i in range(200))
+        out = compact(noise + "TypeError: reason\n" + noise, 800)
+        self.assertIn("201 | TypeError: reason", out)
+        self.assertIn("1 com indício", out)
+        self.assertIn("ENOENT", compact(noise + "ENOENT\n" + noise))
+
+    def test_no_overlap_and_warnings(self):
+        self.assertEqual(compact("a " * 500 + "FATAL: erro1", 800).count("FATAL: erro1"), 1)
+        self.assertIn("WARN: disco", compact("a " * 600 + "WARN: disco" + " b" * 600, 800))
+
+    def test_exact_limit(self):
+        for data in ("õ" * 800, "a" * 799 + "\n"):
+            self.assertEqual(compact(data, 800), data)
+
+    def test_control_sequences(self):
+        self.assertEqual(compact("\x1b]8;;https://example.com\x1b\\OK\x1b]8;;\x07\n"), "OK\n")
+
+    def test_input_modes(self):
+        raw = b"\xff\ra\r\nb\nc"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "-log com espaco"
+            path.write_bytes(raw)
+            for args in ([], ["--", str(path)]):
+                run = subprocess.run([sys.executable, "-B", str(SCRIPT), "log", *args],
+                                     input=raw, capture_output=True, check=True)
+                self.assertEqual(run.stdout, "�\na\nb\nc".encode("utf-8"))
+
+    def test_cli_errors(self):
+        for args, data in ((["--limite", "799"], b""), (["--limite", "32001"], b""),
+                           ([], b"bin\x00data")):
+            run = subprocess.run([sys.executable, "-B", str(SCRIPT), "log", *args],
+                                 input=data, capture_output=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertFalse(run.stdout)
+            self.assertNotIn(b"Traceback", run.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "Bash indisponível")
     def test_pipeline(self):
         env = dict(os.environ, PY=sys.executable, SCRIPT=str(SCRIPT))
         result = subprocess.run(["bash", "-c",
