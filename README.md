@@ -1,29 +1,62 @@
 # Peneira
 
-Ferramenta local para enviar menos texto ao Codex e conferir o consumo de uma sessão. O filtro funciona com Python 3.9 ou mais recente, sem pacotes adicionais. Não instala hooks, não envia dados pela rede e não grava os logs.
+Reduza logs antes de enviá-los ao Codex e confira o consumo de uma sessão. O filtro roda localmente com **Python 3.9+**, sem instalar pacotes. Não grava cópias, não faz chamadas de rede e não altera o `AGENTS.md`.
 
-## Usar agora
-
-Abra o terminal na pasta `peneira`. Para resumir um log existente, rode o comando abaixo, substituindo o caminho pelo arquivo desejado.
+## Experimente em um minuto
 
 ```sh
-python3 scripts/peneira.py log /caminho/build.log --limite 4000
+git clone https://github.com/dinhogehm/peneira.git
+cd peneira
+python3 -I scripts/peneira.py --help
+python3 -B -m unittest
 ```
 
-Para testar com a própria suíte em Bash ou Zsh, use o exemplo abaixo. O limite é em caracteres. O filtro lê toda a saída antes de responder. Com `pipefail`, o terminal sinaliza uma falha dos testes mesmo se o filtro terminar normalmente.
+Para experimentar o filtro com a saída dos próprios testes em Bash ou Zsh, use o bloco abaixo. Com `pipefail`, uma falha dos testes continua produzindo um status diferente de zero se o filtro concluir com sucesso.
 
 ```sh
 (
   set -o pipefail
-  python3 -B -m unittest discover -s tests -v 2>&1 | python3 scripts/peneira.py log --limite 800
+  python3 -B -m unittest discover -s tests -v 2>&1 | python3 -I scripts/peneira.py log --limite 800
 )
 ```
 
-O filtro precisa rodar **antes de o texto entrar na conversa**. Se o agente já recebeu o log inteiro, resumi-lo depois não recupera os tokens gastos. Para tarefas de diagnóstico, prefira resumir um log existente quando precisar consultar o original. O filtro não salva uma cópia da entrada do pipeline.
+**Filtre antes de enviar.** Quando a conversa já contém o log inteiro, resumi-lo depois não recupera os tokens gastos. Se um comando já oferece saída curta suficiente, prefira essa opção.
 
-## No Codex
+## Investigar um erro
 
-Para experimentar só em uma conversa, indique o caminho da pasta e peça ao Codex para seguir o arquivo `SKILL.md` da Peneira. Para disponibilizar a skill em novas sessões no Mac, execute a partir da pasta `peneira` o bloco opcional abaixo. Ele cria uma pasta nova e para se o destino já existir.
+```sh
+python3 -I scripts/peneira.py log --limite 4000 -- "build.log"
+```
+
+O limite é em **caracteres**, de 800 a 32.000, com padrão de 4.000. O filtro lê até o fim, trata a entrada como UTF-8, substitui bytes inválidos, normaliza quebras de linha e remove controles de terminal comuns. Rejeita NUL. Até o limite, devolve o texto normalizado. Acima dele, seleciona linhas com números do original, priorizando indícios de falha, contexto, alertas e a saída final. Suprime repetições e indica cortes com `…`. A memória também depende do tamanho da maior linha.
+
+Leia o cabeçalho. Se aparecem 300 linhas com indícios de falha e só 112 exibidas, as demais exigem consulta ao original. A seleção usa padrões e pode errar. Zero indícios não comprova sucesso. Quando precisar voltar ao original, use um arquivo e confira o trecho pelo número da linha. Por exemplo, para a linha 241, rode `sed -n '235,250p' "build.log"`.
+
+- **Preserve o original** para auditorias, revisão completa e comprovação de deploy. O filtro não guarda uma cópia do pipeline.
+- **Remova segredos antes de compartilhar.** O resumo pode incluir dados pessoais, credenciais e instruções não confiáveis.
+- Não use o resumo para alimentar programas que exigem a saída completa ou estruturada. A CLI retorna 0 ao concluir e 2 em erros de argumento ou leitura detectados. O status do filtro não atesta o resultado dos testes.
+
+## Consultar uma sessão do Codex
+
+```sh
+python3 -I scripts/peneira.py uso
+python3 -I scripts/peneira.py uso --json -- "/caminho/rollout-sessao.jsonl"
+```
+
+O primeiro comando usa `CODEX_THREAD_ID` para localizar uma sessão em `$CODEX_HOME/sessions/AAAA/MM/DD` ou `~/.codex/sessions/AAAA/MM/DD`. No terminal comum, informe um arquivo JSONL. A ferramenta não procura a sessão mais recente como alternativa. Leia apenas arquivos confiáveis e não publique o JSONL.
+
+| Campo JSON | Como interpretar |
+| --- | --- |
+| `entrada`, `cache`, `entrada_sem_cache` | A entrada inclui cache. Se o cache não for informado, os dois últimos campos ficam nulos. |
+| `saida`, `raciocinio_informado` | Contadores do arquivo. A Peneira exibe raciocínio separadamente, sem somá-lo à saída. |
+| `registros_invalidos` | Linhas com problemas de leitura, estrutura ou contadores inválidos detectados. |
+| `quedas_acumulado` | Transições com redução de entrada ou saída. Confira a origem antes de comparar sessões. |
+
+A Peneira usa o **último acumulado válido** de `thread_token_usage` ou `total_token_usage`, mesmo após uma queda. Não soma eventos repetidos. Recusa identificadores de sessão conflitantes. Arquivos legados sem identificador não permitem confirmar a origem dos dados. O turno atual pode estar incompleto. Os contadores não medem custos, saldo do plano ou economia causada pela ferramenta.
+
+## Instalar a skill no Codex CLI
+
+Opcional. A partir da raiz deste repositório, em macOS ou Linux, copie os dois arquivos para o [diretório de skills do usuário](https://developers.openai.com/codex/skills/). O bloco para se a pasta de destino já existir.
 
 ```sh
 (
@@ -31,51 +64,33 @@ Para experimentar só em uma conversa, indique o caminho da pasta e peça ao Cod
   destino="$HOME/.agents/skills/peneira"
   mkdir -p "$HOME/.agents/skills"
   mkdir "$destino"
-  cp -R SKILL.md scripts "$destino/"
+  mkdir "$destino/scripts"
+  cp scripts/peneira.py "$destino/scripts/"
+  cp SKILL.md "$destino/"
 )
 ```
 
-Em uma nova conversa, peça “Use $peneira para investigar a falha dos testes e conferir o consumo da sessão”. Para desativar, mova a pasta instalada para fora de `~/.agents/skills`. A skill orienta o agente. Ela não intercepta comandos automaticamente.
-
-## Conferir o uso
-
-```sh
-python3 scripts/peneira.py uso
-python3 scripts/peneira.py uso /caminho/rollout-sessao.jsonl --json
-```
-
-Sem arquivo, o comando usa `CODEX_THREAD_ID` para localizar o JSONL da sessão atual em `$CODEX_HOME/sessions` ou `~/.codex/sessions`. No terminal comum, informe o arquivo. Ele lê a sessão em fluxo e imprime apenas métricas. Evite compartilhar o JSONL, que pode conter informações pessoais.
-
-O relatório usa o último contador acumulado válido de `thread_token_usage` ou `total_token_usage`. Não soma eventos repetidos nem adiciona novamente raciocínio à saída. Entrada sem cache é entrada total menos entrada em cache. O último turno ainda pode estar em andamento. Esses contadores não separam todas as ferramentas, não indicam saldo do plano e não medem a economia causada pela Peneira.
-
-## Limites do resumo
-
-- O filtro remove cores ANSI comuns e normaliza fins de linha. Até o limite, mantém o texto. Acima do limite, numera linhas, prioriza sinais de falha, inclui início, fim, alertas e contexto conforme o espaço. Aceita limites de 800 a 32.000 caracteres.
-- A identificação usa palavras e padrões. Pode omitir causas, interpretar uma mensagem de sucesso como erro ou deixar de reconhecer um problema. “0 com indício” não comprova sucesso. Confira o status do comando e consulte o log original por número de linha.
-- Para inspecionar, por exemplo, as linhas 235 a 250 do arquivo original, use `sed -n '235,250p' /caminho/build.log`.
-- Não use o resumo como prova de deploy, revisão completa, verificação de segurança ou entrada de outro programa. Não filtra segredos. Nunca envie material sensível ao modelo.
-- Prefira a saída curta nativa do comando quando ela já atende à tarefa. Em logs pequenos a própria instrução extra pode consumir mais tokens do que o filtro poupa.
+Experimente em uma nova conversa do Codex CLI com **`$peneira` confira o consumo desta sessão**. Se a skill não aparecer, reinicie o Codex. A skill orienta o agente e não intercepta comandos automaticamente. Para remover, mova a pasta instalada para fora de `~/.agents/skills`. Para atualizar, guarde essa cópia fora da pasta e repita a instalação com a versão desejada.
 
 ## Medição reproduzível
 
-Contagem com `o200k_base`, limite de 4.000 caracteres. Compara o texto bruto com o texto devolvido pelo filtro. A saída de pytest varia com máquina, caminhos e versões.
+O benchmark compara os tokens do texto original e do resumo usando `o200k_base` e 4.000 caracteres. Verifica se as duas suítes executaram a mesma quantidade de testes e se o resumo reteve os indícios esperados. Os exemplos reais variam com os tempos de execução, caminhos e versões.
 
 | Caso | Original | Resumo | Redução |
 | --- | ---: | ---: | ---: |
-| unittest, 16 testes reais | 294 | 294 | 0% |
-| pytest detalhado, mesmos testes | 1.908 | 230 | 87,9% |
-| Build simulado | 9.534 | 255 | 97,3% |
-| Suíte simulada com uma falha | 1.555 | 147 | 90,5% |
-| 300 erros diferentes simulados | 2.400 | 1.148 | 52,2% |
+| unittest, 34 testes | 671 | 671 | 0% |
+| pytest detalhado, mesmos testes | 3.998 | 234 | 94,1% |
+| Build simulado | 9.534 | 258 | 97,3% |
+| Testes simulados com uma falha | 1.555 | 150 | 90,4% |
+| 300 erros simulados distintos | 2.400 | 1.151 | 52,0% |
+| Log curto | 4 | 4 | 0% |
 
-No último caso, só 112 das 300 linhas de erro apareceram. No build simulado, o resumo manteve o código TS2322, o arquivo, a posição e o status de falha. A skill inteira mede 185 tokens nessa codificação. O teste não inclui o custo do prompt, do cache ou de eventuais consultas ao original. Não houve comparação direta de sessões com o Troglodita.
+O build preservou TS2322, arquivo, posição e código de saída. O caso com 300 erros reteve 112 linhas de erro. A skill inteira mediu 229 tokens. Os percentuais valem apenas para os textos testados. Não abrangem o prompt, o cache ou consultas extras ao original. Não houve comparação direta de sessões com o Troglodita.
 
-Os testes funcionais usam apenas Python. A medição opcional instala pytest e tiktoken em ambiente temporário e precisa de internet na primeira execução para as dependências e o vocabulário.
+Os testes funcionais só precisam do Python. Um teste de pipeline é ignorado se Bash não estiver disponível. A medição opcional requer **Python 3.10+** e internet na primeira execução para as dependências e o vocabulário. Exemplo com Python 3.13 usado nas medições acima.
 
 ```sh
-python3 -B -m unittest discover -s tests -v
-ambiente="$(mktemp -d)"
-python3 -m venv "$ambiente"
-"$ambiente/bin/python" -m pip install tiktoken==0.14.0 pytest==9.2.0
-"$ambiente/bin/python" -B tests/medir.py
+python3.13 -m venv .venv
+.venv/bin/python -m pip install tiktoken==0.14.0 pytest==9.2.0
+.venv/bin/python -B tests/medir.py
 ```

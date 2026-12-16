@@ -1,0 +1,9 @@
+{
+  "name": "peneira-maintenance",
+  "private": true,
+  "description": "Verificações dos mantenedores da Peneira",
+  "scripts": {
+    "pr:merge": "node scripts/verify-pr.mjs",
+    "test": "node --test tests/merge.test.mjs"
+  }
+}
