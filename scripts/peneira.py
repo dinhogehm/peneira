@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Peneira — filtro local de logs e leitura de contadores do Codex."""
+
 import argparse
-from collections import OrderedDict, deque
-from dataclasses import dataclass
 import errno
 import json
 import os
-from pathlib import Path
 import re
 import sys
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 # Remove sequências CSI e OSC (inclusive links), preservando o texto visível.
@@ -16,10 +17,23 @@ ANSI = re.compile(
     r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|[\x01-\x08\x0b-\x1f\x7f-\x9f]"
 )
-CODES = "|".join(sorted(set(errno.errorcode.values()) | {
-    "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ENOENT",
-    "EACCES", "ETIMEDOUT", "EADDRINUSE", "EPIPE", "ERR",
-}))
+CODES = "|".join(
+    sorted(
+        set(errno.errorcode.values())
+        | {
+            "ENOTFOUND",
+            "EAI_AGAIN",
+            "ECONNREFUSED",
+            "ECONNRESET",
+            "ENOENT",
+            "EACCES",
+            "ETIMEDOUT",
+            "EADDRINUSE",
+            "EPIPE",
+            "ERR",
+        }
+    )
+)
 ERROR = re.compile(
     r"\b(?:errors?|erros?|fail(?:ed|ures?|s)?|falh(?:ou|as?)|fatal|panic|"
     r"traceback|exception|assertion|denied|timeout|timed out|killed|segfault|"
@@ -27,10 +41,11 @@ ERROR = re.compile(
     rf"\w+(?:Error|Exception)|(?-i:{CODES})|TS\d{{4,}}|exit (?:code|status) [1-9]\d*)\b|[✗✖❌]",
     re.IGNORECASE,
 )
-WARN = re.compile(r"\b(?:warn(?:ings?)?|avisos?|deprecated|skipped|flaky)\b|⚠", re.I)
+WARN = re.compile(r"\b(?:warn(?:ings?)?|avisos?|deprecated|skipped|flaky)\b|⚠", re.IGNORECASE)
 ZERO = re.compile(
     r"\b(?:(?<![.:-])0\s+(?:errors|failed|failures|warnings|erros|falhas)"
-    r"|(?:errors?|failed|failures?|warnings?|erros?|falhas?)\s*[:=]\s*0(?=\s*(?:$|[,;|)\]])))\b", re.I
+    r"|(?:errors?|failed|failures?|warnings?|erros?|falhas?)\s*[:=]\s*0(?=\s*(?:$|[,;|)\]])))\b",
+    re.IGNORECASE,
 )
 
 
@@ -155,52 +170,115 @@ def summarize(lines, budget=4000):
     for row in list(reversed(tail))[:3] + head + list(tail):
         add(row)
     header = (
-        f"[Resumo parcial | {total} linhas | {total-len(chosen)} omitidas | "
+        f"[Resumo parcial | {total} linhas | {total - len(chosen)} omitidas | "
         f"{failures} com indício de falha ({shown_failures} exibidas) | … indica corte]\n"
     )
     return header + "".join(chosen[n] for n in sorted(chosen))
 
 
-def read_usage(source):
-    # Dois esquemas podem coexistir. Cada registro já é acumulado.
-    last, invalid = None, 0
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Chaves JSON repetidas.")
+    return result
+
+
+def counters(usage):
+    incoming, outgoing = usage["input_tokens"], usage["output_tokens"]
+    cache = usage.get("cached_input_tokens")
+    reasoning = usage.get("reasoning_output_tokens")
+    values = [incoming, outgoing] + [x for x in (cache, reasoning) if x is not None]
+    if any(type(x) is not int or not 0 <= x < 2**63 for x in values) or (cache or 0) > incoming:
+        raise ValueError("Contador inválido.")
+    return dict(
+        entrada=incoming,
+        cache=cache,
+        entrada_sem_cache=None if cache is None else incoming - cache,
+        saida=outgoing,
+        raciocinio_informado=reasoning,
+    )
+
+
+def session_key(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Identificador de sessão inválido.")
+    if SESSION_ID.fullmatch(value):
+        return value.replace("-", "").lower()
+    return value
+
+
+def read_usage(source, expected=None):
+    """Lê o último acumulado válido. Nunca soma esquemas nem mistura sessões."""
+    last, invalid, drops = None, 0, 0
+    identity = session_key(expected) if expected else None
     for line in source:
-        if '"token_usage_record"' not in line and '"token_count"' not in line:
+        if not line.strip():
             continue
         try:
-            event = json.loads(line)
-            p = event["payload"]
-            if event["type"] == "token_usage_record":
-                usage = p["thread_token_usage"]
-            elif event["type"] == "event_msg" and p["type"] == "token_count":
-                if not p.get("info"):
-                    continue
-                usage = p["info"]["total_token_usage"]
-            else:
+            if isinstance(line, bytes):
+                line = line.decode("utf-8")
+            event = json.loads(line.lstrip("\ufeff"), object_pairs_hook=unique_fields)
+            kind = event["type"]
+            if kind not in ("event_msg", "token_usage_record", "session_meta"):
                 continue
-            incoming, outgoing = usage["input_tokens"], usage["output_tokens"]
-            cached, reasoning = usage.get("cached_input_tokens"), usage.get("reasoning_output_tokens")
-            values = [incoming, outgoing] + [x for x in (cached, reasoning) if x is not None]
-            if any(type(x) is not int or x < 0 for x in values) or (cached or 0) > incoming:
+            payload = event["payload"]
+            if not isinstance(payload, dict):
                 raise ValueError
-            last = dict(entrada=incoming, cache=cached,
-                        entrada_sem_cache=None if cached is None else incoming-cached,
-                        saida=outgoing, raciocinio_informado=reasoning)
+            if kind == "event_msg" and payload.get("type") != "token_count":
+                continue
+        except (KeyError, TypeError, ValueError, RecursionError):
+            invalid += 1
+            continue
+
+        # Recusar mistura mesmo quando os contadores da outra sessão estão quebrados.
+        keys = (
+            ("thread_id", "session_id", "id")
+            if kind == "session_meta"
+            else ("thread_id", "session_id")
+        )
+        for key in keys:
+            if payload.get(key) is not None:
+                identifier = session_key(payload[key])
+                if identity is not None and identifier != identity:
+                    raise ValueError(
+                        "Identificadores de sessão incompatíveis. Use um único arquivo de sessão."
+                    )
+                identity = identifier
+        if kind == "session_meta":
+            continue
+        try:
+            if kind == "event_msg":
+                if payload["info"] is None:
+                    continue
+                usage = payload["info"]["total_token_usage"]
+            else:
+                usage = payload["thread_token_usage"]
+            current = counters(usage)
         except (KeyError, TypeError, ValueError, AttributeError):
             invalid += 1
+            continue
+        if last and any(current[k] < last[k] for k in ("entrada", "saida")):
+            drops += 1
+        last = current
     if last is None:
         raise ValueError("Nenhum contador acumulado compatível encontrado.")
     last["registros_invalidos"] = invalid
+    last["quedas_acumulado"] = drops
     return last
+
+
+SESSION_ID = re.compile(
+    r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", re.IGNORECASE
+)
 
 
 def current_session():
     thread = os.environ.get("CODEX_THREAD_ID", "")
-    if not re.fullmatch(r"[a-fA-F0-9-]{32,36}", thread):
-        raise ValueError("Sem ID da sessão atual. Informe um arquivo JSONL.")
+    if not SESSION_ID.fullmatch(thread):
+        raise ValueError("Sem ID válido da sessão atual. Informe um arquivo JSONL.")
     root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
     paths = list(root.glob(f"????/??/??/rollout-*-{thread}.jsonl"))
-    if len(paths) != 1:
+    if len(paths) != 1 or not paths[0].is_file() or paths[0].is_symlink():
         raise ValueError("Sessão atual não identificada de forma única. Informe um arquivo JSONL.")
     return paths[0]
 
@@ -208,16 +286,20 @@ def current_session():
 def report(data):
     def fmt(number):
         return "indisponível" if number is None else f"{number:,}".replace(",", ".")
+
     cache = fmt(data["cache"])
     if data["entrada"] and data["cache"] is not None:
-        cache += f' ({100 * data["cache"] / data["entrada"]:.1f}%)'.replace(".", ",")
-    return (f'Entrada acumulada    {fmt(data["entrada"])}\n'
-            f'  Com cache          {cache}\n'
-            f'  Sem cache          {fmt(data["entrada_sem_cache"])}\n'
-            f'Saída registrada     {fmt(data["saida"])}\n'
-            f'Raciocínio informado {fmt(data["raciocinio_informado"])} (não somado à saída)\n'
-            f'Registros inválidos  {data["registros_invalidos"]}\n'
-            'Último contador disponível. Não representa custo nem tamanho da janela.')
+        cache += f" ({100 * data['cache'] / data['entrada']:.1f}%)".replace(".", ",")
+    return (
+        f"Entrada acumulada    {fmt(data['entrada'])}\n"
+        f"  Com cache          {cache}\n"
+        f"  Sem cache          {fmt(data['entrada_sem_cache'])}\n"
+        f"Saída registrada     {fmt(data['saida'])}\n"
+        f"Raciocínio informado {fmt(data['raciocinio_informado'])} (não somado à saída)\n"
+        f"Registros inválidos  {data['registros_invalidos']}\n"
+        f"Quedas no acumulado  {data['quedas_acumulado']}\n"
+        "Último contador disponível. Não representa custo nem tamanho da janela."
+    )
 
 
 def main():
@@ -242,11 +324,21 @@ def main():
                 result = summarize(sys.stdin, args.limite)
             sys.stdout.buffer.write(result.encode("utf-8"))
         else:
-            with (args.arquivo or current_session()).open(encoding="utf-8", errors="replace") as stream:
-                data = read_usage(stream)
+            path = args.arquivo or current_session()
+            if not path.is_file():
+                raise ValueError("Informe um arquivo JSONL regular e acessível.")
+            expected = None if args.arquivo else os.environ["CODEX_THREAD_ID"]
+            with path.open("rb") as stream:
+                data = read_usage(stream, expected)
             print(json.dumps(data, ensure_ascii=False) if args.json else report(data))
         return 0
-    except (OSError, ValueError) as exc:
+    except OSError:
+        print(
+            "Peneira — Falha de leitura ou escrita. Verifique o caminho e as permissões.",
+            file=sys.stderr,
+        )
+        return 2
+    except ValueError as exc:
         print(f"Peneira — {exc}", file=sys.stderr)
         return 2
 
