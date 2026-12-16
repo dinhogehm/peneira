@@ -14,15 +14,17 @@ if [ -n "${ZSH_VERSION:-}" ]; then
     # Expansão nativa do Zsh. O Bash não executa este ramo.
     # shellcheck disable=SC2296
     _PENEIRA_ARQUIVO=${(%):-%x}
+    # Resolva o caminho sem acionar chpwd ou capturar o título do terminal.
+    _PENEIRA_SCRIPT="${_PENEIRA_ARQUIVO:A:h}/peneira.py"
     _PENEIRA_PYTHON=${PENEIRA_PYTHON:-$(whence -p python3)}
 elif [ -n "${BASH_VERSION:-}" ]; then
     _PENEIRA_ARQUIVO=${BASH_SOURCE[0]}
+    _PENEIRA_SCRIPT="$(CDPATH='' cd -P -- "$(dirname -- "$_PENEIRA_ARQUIVO")" >/dev/null && pwd)/peneira.py"
     _PENEIRA_PYTHON=${PENEIRA_PYTHON:-$(type -P python3)}
 else
     printf '%s\n' 'Use Bash ou Zsh.' >&2
     return 1
 fi
-_PENEIRA_SCRIPT="$(CDPATH='' cd -P -- "$(dirname -- "$_PENEIRA_ARQUIVO")" && pwd)/peneira.py"
 unset _PENEIRA_ARQUIVO
 if [[ "$_PENEIRA_PYTHON" != /* || ! -x "$_PENEIRA_PYTHON" || ! -r "$_PENEIRA_SCRIPT" ||
       ! -r "${_PENEIRA_SCRIPT%/*}/terminal.py" || ! -r "${_PENEIRA_SCRIPT%/*}/metricas.py" ]] ||

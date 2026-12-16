@@ -101,6 +101,9 @@ class ActivationTests(unittest.TestCase):
 
     def exercise(self, shell):
         prefix = 'source "$PLUGIN" || exit 9; '
+        if shell == "zsh":
+            # Temas de terminal podem escrever o título da janela a cada mudança de pasta.
+            prefix = "function chpwd { echo titulo; }; " + prefix
         code, text = self.shell(shell, prefix * 2 + "npm run build")
         self.assertEqual(code, 23, text)
         self.assertIn("Resumo parcial", text)
