@@ -9,9 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "peneira.py"
-sys.path.insert(0, str(SCRIPT.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from peneira import current_session, read_usage, summarize
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "peneira.py"
 
 FILL = "ok ... tarefa concluída\n" * 1000
 
