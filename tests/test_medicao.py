@@ -13,7 +13,7 @@ class MeasurementTests(unittest.TestCase):
     def test_runner_count_and_skips(self):
         summaries = [
             "Ran 117 tests in 0.01s\nOK (skipped=1)\n",
-            "==== 116 passed, 1 skipped in 0.08s ====\n",
+            "==== 116 passed, 1 skipped, 4 subtests passed in 0.08s ====\n",
         ]
         with patch.object(medir, "run_suite", side_effect=summaries):
             results = list(medir.real_cases())
