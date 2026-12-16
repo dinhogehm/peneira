@@ -311,10 +311,32 @@ def main():
     audit = cmd.add_parser("uso", help="Lê somente uma sessão. Sem arquivo, usa a atual.")
     audit.add_argument("arquivo", type=Path, nargs="?")
     audit.add_argument("--json", action="store_true")
+    execute = cmd.add_parser(
+        "executar", help="Filtra um comando e registra a diferença por projeto."
+    )
+    execute.add_argument("--limite", type=int, default=4000, help="Limite do resumo em caracteres.")
+    execute.add_argument("comando", nargs=argparse.REMAINDER, help="Use -- antes do comando.")
+    metrics = cmd.add_parser("metricas", help="Mostra a redução observada na saída dos comandos.")
+    metrics.add_argument("--todos", action="store_true", help="Inclui todos os projetos locais.")
+    metrics.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    if args.cmd == "log" and not 800 <= args.limite <= 32000:
+    if args.cmd in ("log", "executar") and not 800 <= args.limite <= 32000:
         parser.error("Use um limite entre 800 e 32000.")
     try:
+        if args.cmd in ("executar", "metricas"):
+            # Em modo isolado (-I), só importe os módulos da própria instalação.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import metricas
+
+            if args.cmd == "metricas":
+                print(metricas.report(args.todos, args.json))
+                return 0
+            import terminal
+
+            command = args.comando
+            if command[:1] == ["--"]:
+                command = command[1:]
+            return terminal.run(command, args.limite, summarize, metricas.record)
         if args.cmd == "log":
             if args.arquivo:
                 with args.arquivo.open(encoding="utf-8", errors="replace") as stream:

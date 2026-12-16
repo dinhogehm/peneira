@@ -46,7 +46,11 @@ def real_cases():
     )
     normal = re.search(r"^Ran ([1-9]\d*) tests? in .+$", suite, re.M)
     status = re.search(r"^OK(?: \(skipped=(\d+)\))?$", suite, re.M)
-    pytest = re.search(r"^=+ ([1-9]\d*) passed(?:, (\d+) skipped)? in .+ =+$", verbose, re.M)
+    pytest = re.search(
+        r"^=+ ([1-9]\d*) passed(?:, (\d+) skipped)?(?:, \d+ subtests? passed)? in .+ =+$",
+        verbose,
+        re.M,
+    )
     if not (normal and status and pytest):
         raise RuntimeError("Não foi possível confirmar os resultados das duas suítes.")
     skipped = int(status[1] or 0)
